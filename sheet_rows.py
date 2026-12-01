@@ -109,23 +109,29 @@ def find_misplaced_rows(
     names_by_symbol: dict[str, str],
 ) -> list[MisplacedRow]:
     """
-    Rows the old append_row() put in the wrong place. Deliberately strict —
-    a row qualifies only if ALL of these hold:
-      • its nse_symbol cell is empty
-      • it has 3–4 non-empty cells, in this order: SYMBOL, NAME, [date], "Watching"
+    Blocks the old append_row() wrote in the wrong place. It always wrote the
+    5-cell sequence  [SYMBOL, NAME, listing_date, "", "Watching"], so we look
+    for exactly that sequence anywhere OUTSIDE the nse_symbol column — even in
+    rows that also hold real data. Deliberately strict:
       • SYMBOL is a known feed symbol and NAME is exactly that IPO's name
-    Anything a human typed will not match, so it is never touched.
+      • the date cell is non-empty, the 4th cell empty, the 5th "Watching"
+    Only those 4 cells are reported; anything a human typed will not match.
     """
     found: list[MisplacedRow] = []
     for row_number, row in enumerate(all_values[1:], start=2):
-        if _cell(row, layout.sym_col):
-            continue
-        filled = [(i, v.strip()) for i, v in enumerate(row) if v.strip()]
-        if len(filled) not in (3, 4):
-            continue
-        sym, name, last = filled[0][1].upper(), filled[1][1], filled[-1][1]
-        if sym in names_by_symbol and name == names_by_symbol[sym] and last == APPENDED_STATUS:
-            found.append(MisplacedRow(row_number, sym, tuple(i + 1 for i, _ in filled)))
+        for j in range(len(row)):
+            if j == layout.sym_col:
+                continue
+            sym = _cell(row, j).upper()
+            if sym not in names_by_symbol:
+                continue
+            if (
+                _cell(row, j + 1) == names_by_symbol[sym]
+                and _cell(row, j + 2)
+                and not _cell(row, j + 3)
+                and _cell(row, j + 4) == APPENDED_STATUS
+            ):
+                found.append(MisplacedRow(row_number, sym, (j + 1, j + 2, j + 3, j + 5)))
     return found
 
 

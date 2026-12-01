@@ -39,6 +39,9 @@ def _sheet() -> list[list[str]]:
         ["", "", "", "", "", "", "HEROMOTORS", "check later", "", "", "Watching"],
         # User row with a different name — must NOT be touched
         ["", "", "", "", "", "", "MAHACOAL", "Mahanadi Coal", "2026-11-27", "", "Watching"],
+        # Misplaced block sitting NEXT TO a real row (columns S.. beside A–F data)
+        ["KISSHT", "Kissht Ltd.", "2026-05-01", "", "T3 Hit", "99",
+         "MAHACOAL", "Mahanadi Coalfields Ltd.", "2026-11-27", "", "Watching"],
     ]
 
 
@@ -61,8 +64,8 @@ def test_layout_requires_symbol_title() -> None:
 def test_existing_symbols_and_last_symbol_row() -> None:
     values = _sheet()
     layout = SheetLayout.from_values(values)
-    assert existing_symbols(values, layout) == {"MANIKA"}
-    assert last_symbol_row(values, layout) == 2  # misplaced rows below don't count
+    assert existing_symbols(values, layout) == {"MANIKA", "KISSHT"}
+    assert last_symbol_row(values, layout) == 7
 
 
 def test_find_misplaced_rows_is_strict() -> None:
@@ -71,7 +74,13 @@ def test_find_misplaced_rows_is_strict() -> None:
     assert [(m.row_number, m.nse_symbol, m.columns) for m in found] == [
         (3, "HEROMOTORS", (7, 8, 9, 11)),
         (4, "HEROMOTORS", (7, 8, 9, 11)),
+        (7, "MAHACOAL", (7, 8, 9, 11)),   # found beside real data; KISSHT row data untouched
     ]
+
+
+def test_correctly_placed_row_is_not_misplaced() -> None:
+    values = [HEADER, ["HEROMOTORS", "Hero Motors Ltd.", "2026-09-23", "", "Watching", ""]]
+    assert find_misplaced_rows(values, SheetLayout.from_values(values), NAMES) == []
 
 
 def test_plan_writes_only_under_matching_titles_from_start_row() -> None:
