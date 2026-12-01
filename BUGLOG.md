@@ -125,6 +125,19 @@ ALTER TABLE signals ADD COLUMN IF NOT EXISTS gtt_t2_id INTEGER;
 
 ---
 
+### CHANGE-005 — Stop tracking finished or old IPOs (Dec 2026)
+**File:** `ipo_alert.py` → `load_ipo_list()` / `stop_tracking_reason()`
+**Rule:** An IPO is no longer tracked once **any** of these is true:
+- it was listed more than 4 calendar months ago (`MAX_TRACKING_MONTHS`)
+- its sheet status is `T3 Hit`
+- its sheet status is `SL Hit`
+
+**Effect:** The row is **frozen**. It keeps its final values in the sheet but is no longer scanned, written back, or included in Telegram alerts or the EOD summary.
+
+The run that first detects T3/SL still writes the result and shows it once in that day's summary. Rows are never deleted. When first enabled (1 Dec 2026), 39 of 107 IPOs were frozen (15 T3 Hit, 9 SL Hit, 15 older than 4 months), leaving 68 tracked.
+
+---
+
 ## Known Limitations / Future Work
 
 | # | Item | Priority |

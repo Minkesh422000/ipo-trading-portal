@@ -168,7 +168,9 @@ def load_ipo_list(csv_url: str) -> tuple[list[dict], dict[str, float]]:
             sys.exit(1)
 
     reader = csv.DictReader(io.StringIO(raw))
+    today = date.today()
     ipos, capital_map = [], {}
+    frozen: dict[str, list[str]] = {}
     for row in reader:
         sym = row.get("nse_symbol", "").strip().upper()
         name = row.get("name", sym).strip()
@@ -180,7 +182,10 @@ def load_ipo_list(csv_url: str) -> tuple[list[dict], dict[str, float]]:
         except ValueError:
             print(f"[WARN] Skipping {sym} — bad listing_date: {listing_raw!r}")
             continue
-        if (date.today() - listing_date).days > 730:
+
+        reason = stop_tracking_reason(listing_date, row.get("status", ""), today)
+        if reason:
+            frozen.setdefault(reason, []).append(sym)
             continue
 
         capital_raw = row.get("capital_allocated", "").strip().replace(",", "")
@@ -191,8 +196,38 @@ def load_ipo_list(csv_url: str) -> tuple[list[dict], dict[str, float]]:
 
         ipos.append({"nse_symbol": sym, "name": name, "listing_date": listing_date})
 
+    for reason, syms in frozen.items():
+        print(f"[SHEET] Frozen ({reason}): {len(syms)} — {', '.join(syms)}")
     print(f"[SHEET] Loaded {len(ipos)} active IPO(s)")
     return ipos, capital_map
+
+
+# ── Tracking window ────────────────────────────────────────────────────────────
+# An IPO stops being tracked once ANY of these is true. Its sheet row is then
+# frozen: never re-scanned, never re-written, never included in Telegram.
+# The run that first detects T3/SL still writes the final values and shows it
+# once in that day's summary; from the next run on it is frozen.
+MAX_TRACKING_MONTHS = 4
+CLOSED_STATUSES = ("T3 Hit", "SL Hit")
+
+
+def _months_before(d: date, months: int) -> date:
+    """Same day `months` calendar months earlier (clamped to month end)."""
+    year, month = divmod(d.year * 12 + d.month - 1 - months, 12)
+    month += 1
+    next_month_first = date(year + (month == 12), month % 12 + 1, 1)
+    last_day = (next_month_first - timedelta(days=1)).day
+    return date(year, month, min(d.day, last_day))
+
+
+def stop_tracking_reason(listing_date: date, sheet_status: str, today: date) -> str:
+    """Why this IPO is no longer tracked ('' if it still is)."""
+    status = (sheet_status or "").strip()
+    if status in CLOSED_STATUSES:
+        return status
+    if listing_date < _months_before(today, MAX_TRACKING_MONTHS):
+        return f"listed > {MAX_TRACKING_MONTHS} months ago"
+    return ""
 
 
 # ── 4. Fetch OHLC ──────────────────────────────────────────────────────────────

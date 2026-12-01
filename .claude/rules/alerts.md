@@ -23,6 +23,11 @@ paths:
 - FRESH: 🚨 header, signal date, entry/SL/R, T1/T2/T3, R:R ratio, capital/qty if set
 - EOD summary: ✅ header, run time IST, scanned count, alerts sent, status breakdown, sheet link
 
+## Tracking Window
+- Stop tracking an IPO once ANY is true: listed > 4 months ago, status `T3 Hit`, status `SL Hit`
+- Stopped IPOs are frozen in the sheet (never deleted, never re-written) and excluded from all Telegram messages
+- Logic lives in `ipo_alert.stop_tracking_reason()` — don't duplicate it
+
 ## Never
 - Send alerts for WATCHING or PAST status
 - Send the same alert twice for the same symbol + status
