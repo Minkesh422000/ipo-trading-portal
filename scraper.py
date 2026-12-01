@@ -112,13 +112,19 @@ def fetch_ipo_listings_for_year(year: int, session: Optional[requests.Session] =
     return result
 
 
+def _fy_num(d: date) -> int:
+    """Map a calendar date to Chittorgarh's fiscal year number.
+    year N = FY Apr(N-1)–Mar(N), so Apr–Dec of year Y → N = Y+1."""
+    return d.year + 1 if d.month >= 4 else d.year
+
+
 def fetch_ipo_listings(
     from_date: date,
     to_date: date,
     conn: sqlite3.Connection,
     force_refresh: bool = False,
 ) -> list[dict]:
-    years = list(range(from_date.year, to_date.year + 1))
+    years = sorted(set([_fy_num(from_date), _fy_num(to_date)]))
     session = requests.Session()
     all_ipos: list[dict] = []
 

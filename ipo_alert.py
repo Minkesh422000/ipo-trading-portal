@@ -394,7 +394,14 @@ def fetch_chittorgarh_ipos(days_back: int = 90) -> list[dict]:
 
     today     = date.today()
     from_date = today - timedelta(days=days_back)
-    years     = sorted(set([from_date.year, today.year]))
+
+    # Chittorgarh uses fiscal year: year N = FY Apr(N-1)–Mar(N)
+    # e.g. year=2027 → "2026-27" covers Apr 2026–Mar 2027
+    # Dates in Apr–Dec of year Y map to fiscal year N = Y+1
+    def _fy_num(d: date) -> int:
+        return d.year + 1 if d.month >= 4 else d.year
+
+    years     = sorted(set([_fy_num(from_date), _fy_num(today)]))
 
     all_ipos: list[dict] = []
     for year in years:
