@@ -100,8 +100,28 @@ ALTER TABLE signals ADD COLUMN IF NOT EXISTS gtt_t2_id INTEGER;
 - Weekly live CI check: `.github/workflows/feed_health.yml` (`pytest -m live`).
 - Tests: `tests/test_ipo_feed.py`, `tests/test_scraper_cache.py`, `tests/test_feed_live.py`.
 
-**Backfill:** automatic. The next run's 90-day window appends all missed IPOs as `Watching`.
+**Backfill:** done 1 Dec 2026 with `task=backfill-apply`: 34 IPOs written to rows 75–108.
 **Docs/runbook:** `docs/IPO_FEED_ARCHITECTURE.md`
+
+---
+
+### BUG-009 — Sheet sync: `append_row()` placed rows outside the `nse_symbol` column
+**File:** `ipo_alert.py` → `sync_ipos_to_sheet()`
+**Symptom:** The sync logged "+ HEROMOTORS …" on two consecutive runs. The scanner never saw the rows, and the second run added them all again.
+**Root cause:** `ws.append_row()` lets Google guess the table position, so values were not placed under the column titles.
+**Fix:** New `sheet_rows.py`.
+- Columns are found by reading the **header titles in row 1**, and values are written only under `nse_symbol` / `name` / `listing_date` / `status`.
+- Writes go to explicit A1 cells starting at the row after the last `nse_symbol`, and are refused if a target cell is not empty.
+- The sheet is re-read to verify. If the symbols are missing, a Telegram alert is sent.
+
+**One-time backfill:** `tools/backfill_sheet.py`, run via `ipo_alerts.yml` with `task=backfill-dry-run`, then `backfill-apply`.
+
+---
+
+### BUG-010 — OHLC: Yahoo returned 1 bar for recent IPOs from GitHub runners
+**File:** `ipo_alert.py` → `fetch_all_ohlc()`
+**Symptom:** 16 newly added IPOs showed `No Data`. The same query run locally returned full history.
+**Fix:** `_fetch_bars_with_fallback()` checks the bar count against weekdays since listing. If it's too short, it retries with NSE `period=max`, then the `.BO` ticker. The log shows when a fallback was used.
 
 ---
 

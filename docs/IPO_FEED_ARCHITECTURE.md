@@ -124,7 +124,19 @@ Symptoms: a Telegram `⚠️ IPO feed problem`, the `IPO Feed Health` workflow g
 
 Callers don't change.
 
-## 7. Incident history
+## 7. Writing to the Google Sheet (`sheet_rows.py`)
+
+- **Columns come from the header titles in row 1**, never fixed positions. `nse_symbol` is required, and `name`, `listing_date` and `status` are written only if their title exists. Titles are matched case- and space-insensitively (`NSE Symbol` = `nse_symbol`).
+- **New rows start right after the last row with an `nse_symbol`**. A target cell that isn't empty aborts the write, so existing data is never overwritten.
+- After writing, the sheet is **re-read to verify** each symbol is in the `nse_symbol` column. If not, the run sends a Telegram alert.
+- Never use `ws.append_row()`, which caused BUG-009.
+
+**One-time backfill.** Use Actions → *IPO Breakout WhatsApp Alerts* → Run workflow:
+1. Run with `task=backfill-dry-run`, `days_back=90`, `start_row=0`, where 0 means the next free row. It prints every cell it would write.
+2. Run with `task=backfill-apply` to write and verify.
+3. Run with `task=scan` to calculate the statuses and prices for the new rows.
+
+## 8. Incident history
 
 **BUG-008 (Sep–Dec 2026): IPO sync silently stopped after MANIKA (listed 21 Sep 2026).**
 Chittorgarh changed `sub_parameter_id` from `0` to `all`. The old URL returned `200 OK` with zero rows, the code treated that as "no new IPOs", and about 36 mainboard IPOs (HEROMOTORS … MAHACOAL) were never added.
