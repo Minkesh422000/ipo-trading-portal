@@ -86,6 +86,25 @@ ALTER TABLE signals ADD COLUMN IF NOT EXISTS gtt_t2_id INTEGER;
 
 ---
 
+### BUG-008 — IPO auto-sync silently stopped after MANIKA (21 Sep 2026)
+**Files:** `scraper.py`, `ipo_alert.py` → replaced by the new `ipo_feed/` package
+**Symptom:** No IPO listed after Manika Plastech (2026-09-21) was added to the sheet or alerted. Runs stayed green and logged "Found 0 recently listed NSE IPOs".
+**Root cause:** Chittorgarh changed report 25's `sub_parameter_id` path segment from `0` to `all`. `…/mainboard/0` now returns HTTP 200 with **0 rows for every year**, and the code treated an empty reply as "no new IPOs". About 36 mainboard IPOs were missed (HEROMOTORS, JSIPL, SSRETAIL … CRYSTALCP, MAHACOAL).
+**Wrong first fix (reverted):** `72c4602` assumed the `year` segment was fiscal and sent `year=2027` in Dec 2026, which also returns 0 rows. The `year` segment is the **calendar** year, and the `fy` segment is ignored.
+**Contributing design flaws:** duplicated fetch/year logic in two files, no empty-response detection, a `scrape_cache` that never expired, and the URL parameters hard-coded in a string.
+**Fix:**
+- New `ipo_feed/` package is the single source of IPO listings (`get_recent_listings`), with calendar-year selection.
+- Primary URL is `mainboard/all`. Ordered fallbacks are `all/all` (SME filtered locally) and legacy `mainboard/0`.
+- Health verdict: `FETCH_FAILED / EMPTY / SCHEMA_CHANGED / STALE / FALLBACK_USED / OK`. Anything other than OK sends a Telegram ⚠️, and the EOD summary always shows a `📡 Feed:` line.
+- `scraper.py` is now a thin facade. The current year's cache expires after 6 h, and empty results are never cached.
+- Weekly live CI check: `.github/workflows/feed_health.yml` (`pytest -m live`).
+- Tests: `tests/test_ipo_feed.py`, `tests/test_scraper_cache.py`, `tests/test_feed_live.py`.
+
+**Backfill:** automatic. The next run's 90-day window appends all missed IPOs as `Watching`.
+**Docs/runbook:** `docs/IPO_FEED_ARCHITECTURE.md`
+
+---
+
 ## Known Limitations / Future Work
 
 | # | Item | Priority |

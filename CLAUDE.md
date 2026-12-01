@@ -15,7 +15,9 @@
 | `ipo_alert.py` | Main pipeline — fetch → compute → alert → write sheet |
 | `strategies/ipo_breakout.py` | 2-Week Breakout strategy engine |
 | `core/notifier.py` | Telegram send_message() |
-| `scraper.py` | Chittorgarh IPO listings API |
+| `ipo_feed/` | **Only** place that fetches IPO listings (Chittorgarh provider, health checks). Never inline Chittorgarh URLs elsewhere |
+| `docs/IPO_FEED_ARCHITECTURE.md` | Feed design, API contract, health states, "source changed" runbook |
+| `scraper.py` | Back-compat facade over `ipo_feed` + DB cache (portal / Streamlit callers) |
 | `alert_state.json` | Per-symbol last alerted status (dedup) |
 | `sample_ipos.csv` | Local test data (7 IPOs, no auth needed) |
 | `.github/workflows/ipo_alerts.yml` | GitHub Actions cron workflow |
@@ -28,6 +30,8 @@ GSHEET_CSV_URL=sample_ipos.csv \
   TELEGRAM_BOT_TOKEN=... \
   TELEGRAM_CHAT_ID=... \
   python ipo_alert.py                   # Local test with sample data
+pytest                                  # Offline tests
+pytest -m live                          # Live check of the IPO feed (real API)
 ```
 
 ## Environment Variables

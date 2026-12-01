@@ -348,6 +348,22 @@ def get_scrape_cache(conn: Optional[sqlite3.Connection], year: int) -> Optional[
     return json.loads(row["payload"]) if row else None
 
 
+def get_scrape_cache_entry(
+    conn: Optional[sqlite3.Connection], year: int
+) -> Optional[tuple[list, Optional[str]]]:
+    """Like get_scrape_cache, but also returns `scraped_at` (UTC ISO string) for TTL checks."""
+    if DATABASE_MODE == "supabase":
+        sb = _get_supabase()
+        res = sb.table("scrape_cache").select("payload, scraped_at").eq("year", year).execute()
+        if not res.data:
+            return None
+        return json.loads(res.data[0]["payload"]), res.data[0].get("scraped_at")
+    row = conn.execute(
+        "SELECT payload, scraped_at FROM scrape_cache WHERE year = ?", (year,)
+    ).fetchone()
+    return (json.loads(row["payload"]), row["scraped_at"]) if row else None
+
+
 def upsert_scrape_cache(conn: Optional[sqlite3.Connection], year: int, ipo_list: list[dict]) -> None:
     serialisable = []
     for ipo in ipo_list:

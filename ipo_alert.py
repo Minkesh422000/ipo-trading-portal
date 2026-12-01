@@ -30,6 +30,7 @@ Environment variables:
 from __future__ import annotations
 
 import csv
+import html
 import io
 import json
 import os
@@ -42,6 +43,7 @@ from math import floor
 
 sys.path.insert(0, os.path.dirname(__file__))
 
+from ipo_feed import FeedHealth, FeedResult, get_recent_listings
 from strategies.ipo_breakout import IPOBreakoutStrategy
 
 STATE_FILE = os.path.join(os.path.dirname(__file__), "alert_state.json")
@@ -384,60 +386,64 @@ def build_sheet_row(
 
 # ── 7. Auto-sync new IPOs from Chittorgarh → Sheet ───────────────────────────
 
-def fetch_chittorgarh_ipos(days_back: int = 90) -> list[dict]:
+SYNC_DAYS_BACK = 90
+
+
+def fetch_recent_ipos(days_back: int = SYNC_DAYS_BACK) -> FeedResult:
     """
-    Fetch recently listed IPOs from Chittorgarh API (no DB needed).
-    Returns [{nse_symbol, name, listing_date}] for NSE-listed IPOs
-    that listed within the last `days_back` days.
+    Recently listed NSE mainboard IPOs (newest first) plus a feed-health verdict.
+    All source/URL/year logic lives in ipo_feed — see docs/IPO_FEED_ARCHITECTURE.md.
     """
-    from scraper import fetch_ipo_listings_for_year
-
-    today     = date.today()
-    from_date = today - timedelta(days=days_back)
-
-    # Chittorgarh uses fiscal year: year N = FY Apr(N-1)–Mar(N)
-    # e.g. year=2027 → "2026-27" covers Apr 2026–Mar 2027
-    # Dates in Apr–Dec of year Y map to fiscal year N = Y+1
-    def _fy_num(d: date) -> int:
-        return d.year + 1 if d.month >= 4 else d.year
-
-    years     = sorted(set([_fy_num(from_date), _fy_num(today)]))
-
-    all_ipos: list[dict] = []
-    for year in years:
-        try:
-            all_ipos.extend(fetch_ipo_listings_for_year(year))
-        except Exception as e:
-            print(f"[CHITTORGARH] Failed to fetch {year}: {e}")
-
-    result = []
-    for ipo in all_ipos:
-        sym          = (ipo.get("nse_symbol") or "").strip().upper()
-        listing_date = ipo.get("listing_date")
-        name         = (ipo.get("name") or sym).strip()
-        if not sym or not listing_date:
-            continue
-        if from_date <= listing_date <= today:
-            result.append({"nse_symbol": sym, "name": name, "listing_date": listing_date})
-
-    result.sort(key=lambda x: x["listing_date"], reverse=True)
-    return result
+    today = date.today()
+    print("[FEED] Fetching recent IPO listings...")
+    feed  = get_recent_listings(today - timedelta(days=days_back), today)
+    print(f"[FEED] {feed.health.value}: {len(feed.listings)} NSE mainboard IPOs in last {days_back} days")
+    return feed
 
 
-def sync_chittorgarh_to_sheet(csv_url: str) -> None:
+def build_feed_warning(feed: FeedResult) -> str:
+    """Telegram warning for an unhealthy feed (HTML parse mode)."""
+    details = "\n".join(f"• {html.escape(m)}" for m in feed.messages[:5]) or "• (no details)"
+    impact = (
+        "New IPOs are still being added (via fallback), but the primary endpoint needs updating."
+        if feed.health is FeedHealth.FALLBACK_USED
+        else "New IPOs may NOT be added to the sheet until this is fixed."
+    )
+    return (
+        f"⚠️ <b>IPO feed problem: {feed.health.value}</b>\n\n"
+        f"{details}\n\n"
+        f"{impact}\n"
+        f"<i>Runbook: docs/IPO_FEED_ARCHITECTURE.md</i>"
+    )[:4000]
+
+
+def build_feed_status_line(feed: FeedResult | None) -> str:
+    """One-line feed status for the EOD summary, so a broken feed is visible every day."""
+    if feed is None:
+        return "📡 Feed: <i>not checked</i>"
+    icon = "✓" if feed.ok else "⚠️"
+    source = ", ".join(feed.sources) or "no source"
+    if feed.newest:
+        newest = f"newest {feed.newest.nse_symbol or html.escape(feed.newest.name)} {feed.newest.listing_date:%d %b}"
+    else:
+        newest = "no listings"
+    status = "" if feed.ok else f" <b>{feed.health.value}</b> —"
+    return f"📡 Feed: {icon}{status} {newest} ({source})"
+
+
+def sync_ipos_to_sheet(csv_url: str, feed: FeedResult) -> None:
     """
-    Fetch recent IPOs from Chittorgarh and append any new ones to the Google Sheet.
+    Append IPOs from `feed` that are missing from the Google Sheet.
 
     - Requires GSHEET_SERVICE_ACCOUNT_JSON for write access.
     - Skips silently if credentials are not set.
-    - Only adds NSE-listed IPOs from the last 90 days.
     - Never overwrites existing rows — only appends missing symbols.
     """
     import base64
 
     sa_raw = os.getenv("GSHEET_SERVICE_ACCOUNT_JSON", "").strip()
     if not sa_raw:
-        print("[SYNC] No service account set — skipping Chittorgarh auto-sync.")
+        print("[SYNC] No service account set — skipping IPO auto-sync.")
         return
 
     try:
@@ -447,14 +453,14 @@ def sync_chittorgarh_to_sheet(csv_url: str) -> None:
         print("[SYNC] gspread not installed — skipping sync.")
         return
 
-    # Fetch from Chittorgarh
-    print("[SYNC] Fetching recent IPOs from Chittorgarh...")
-    try:
-        new_ipos = fetch_chittorgarh_ipos(days_back=90)
-    except Exception as e:
-        print(f"[SYNC] Chittorgarh fetch error: {e}")
+    # Newest first, as the sheet has always been appended
+    new_ipos = [
+        {"nse_symbol": l.nse_symbol, "name": l.name or l.nse_symbol, "listing_date": l.listing_date}
+        for l in sorted(feed.listings, key=lambda l: l.listing_date, reverse=True)
+    ]
+    if not new_ipos:
+        print("[SYNC] Feed returned no IPOs — nothing to add.")
         return
-    print(f"[SYNC] Found {len(new_ipos)} recently listed NSE IPOs")
 
     # Open Google Sheet
     try:
@@ -718,8 +724,13 @@ def main() -> None:
     csv_url = _require_env("GSHEET_CSV_URL")
     state   = load_state()
 
-    # Step 1 — Auto-add new IPOs from Chittorgarh (requires service account)
-    sync_chittorgarh_to_sheet(csv_url)
+    # Step 1 — Fetch IPO listings; shout if the feed is unhealthy (never fail silently)
+    feed = fetch_recent_ipos()
+    if not feed.ok:
+        send_alert(build_feed_warning(feed))
+
+    # Step 1b — Auto-add new IPOs to the sheet (requires service account)
+    sync_ipos_to_sheet(csv_url, feed)
 
     # Step 2 — Read the (now up-to-date) sheet
     ipo_list, capital_map = load_ipo_list(csv_url)
@@ -829,6 +840,7 @@ def main() -> None:
         f"✅ <b>IPO Scanner ran — {run_time}</b>\n"
         f"Scanned <b>{len(scanner_rows)}</b> IPOs  |  Alerts sent: <b>{alerts_sent}</b>\n"
         f"{status_lines}\n\n"
+        f"{build_feed_status_line(feed)}\n"
         f"<a href='{sheet_link}'>📊 Open Google Sheet</a>"
     )
     send_alert(summary)
