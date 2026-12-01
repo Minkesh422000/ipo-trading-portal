@@ -541,7 +541,7 @@ def _warn_if_misplaced_rows(ws, ipos: list[NewIpo]) -> None:
     if misplaced:
         rows = ", ".join(str(m.row_number) for m in misplaced[:10])
         print(f"[WARN] [SYNC] {len(misplaced)} misplaced IPO row(s) (rows {rows}…) — "
-              f"run the 'IPO Sheet Backfill' workflow to clean up")
+              f"run the IPO alerts workflow with task=backfill-dry-run, then backfill-apply")
 
 
 # ── 8. Write back to Google Sheet ─────────────────────────────────────────────
