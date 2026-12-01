@@ -211,38 +211,73 @@ def fetch_all_ohlc(ipo_list: list[dict]) -> dict[str, list[dict]]:
         sym = ipo["nse_symbol"]
         listing_date: date = ipo["listing_date"]
         fetch_to = min(date.today(), listing_date + timedelta(days=730))
-
         try:
-            ticker = yf.Ticker(f"{sym}.NS")
-            df = ticker.history(
-                start=listing_date.isoformat(),
-                end=(fetch_to + timedelta(days=1)).isoformat(),
-                interval="1d", auto_adjust=True,
-            )
-            if df is None or df.empty:
-                result[sym] = []
-                print(f"[OHLC] {sym}: no data")
-                continue
-
-            rows = []
-            for ts, row in df.iterrows():
-                bar_date = ts.date() if hasattr(ts, "date") else date.fromisoformat(str(ts)[:10])
-                rows.append({
-                    "date": bar_date.isoformat(),
-                    "open": float(row["Open"]), "high": float(row["High"]),
-                    "low":  float(row["Low"]),  "close": float(row["Close"]),
-                    "volume": int(row.get("Volume", 0)),
-                })
-            rows.sort(key=lambda x: x["date"])
-            result[sym] = rows
-            print(f"[OHLC] {sym}: {len(rows)} bars")
-        except Exception as e:
-            result[sym] = []
+            rows, source = _fetch_bars_with_fallback(yf, sym, listing_date, fetch_to)
+        except Exception as e:  # yfinance raises many unrelated types
+            rows, source = [], ""
             print(f"[OHLC] {sym}: failed — {e}")
-
+        result[sym] = rows
+        if not rows:
+            print(f"[OHLC] {sym}: no data")
+        else:
+            note = "" if source == "NS" else f"  (via {source} fallback)"
+            print(f"[OHLC] {sym}: {len(rows)} bars{note}")
         time.sleep(0.15)
 
     return result
+
+
+def _expected_min_bars(listing_date: date, fetch_to: date) -> int:
+    """Half the weekdays since listing — fewer means Yahoo sent a truncated series."""
+    weekdays = sum(
+        1 for i in range((fetch_to - listing_date).days + 1)
+        if (listing_date + timedelta(days=i)).weekday() < 5
+    )
+    return max(1, weekdays // 2)
+
+
+def _df_to_bars(df, listing_date: date, fetch_to: date) -> list[dict]:
+    rows = []
+    if df is None or df.empty:
+        return rows
+    for ts, row in df.iterrows():
+        bar_date = ts.date() if hasattr(ts, "date") else date.fromisoformat(str(ts)[:10])
+        if not (listing_date <= bar_date <= fetch_to):
+            continue
+        rows.append({
+            "date": bar_date.isoformat(),
+            "open": float(row["Open"]), "high": float(row["High"]),
+            "low":  float(row["Low"]),  "close": float(row["Close"]),
+            "volume": int(row.get("Volume", 0)),
+        })
+    rows.sort(key=lambda x: x["date"])
+    return rows
+
+
+def _fetch_bars_with_fallback(yf, sym: str, listing_date: date, fetch_to: date) -> tuple[list[dict], str]:
+    """
+    Yahoo sometimes returns a truncated series (e.g. 1 bar) for recent IPOs when
+    queried with start/end from cloud IPs. Try, in order, until the bar count is
+    plausible: NSE start/end → NSE period=max → BSE start/end. Returns (bars, source).
+    """
+    end = (fetch_to + timedelta(days=1)).isoformat()
+    attempts = (
+        ("NS", f"{sym}.NS", {"start": listing_date.isoformat(), "end": end}),
+        ("NS max", f"{sym}.NS", {"period": "max"}),
+        ("BSE", f"{sym}.BO", {"start": listing_date.isoformat(), "end": end}),
+    )
+    need = _expected_min_bars(listing_date, fetch_to)
+    best: tuple[list[dict], str] = ([], "")
+    for source, ticker, kwargs in attempts:
+        bars = _df_to_bars(
+            yf.Ticker(ticker).history(interval="1d", auto_adjust=True, **kwargs),
+            listing_date, fetch_to,
+        )
+        if len(bars) >= need:
+            return bars, source
+        if len(bars) > len(best[0]):
+            best = (bars, source)
+    return best
 
 
 # ── 5. Hit-date helpers ────────────────────────────────────────────────────────
