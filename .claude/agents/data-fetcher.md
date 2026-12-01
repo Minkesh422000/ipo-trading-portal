@@ -16,9 +16,11 @@ yfinance rules:
 - Dates from yfinance are timezone-aware — use `.date()` to strip tz
 
 Chittorgarh API:
-- URL: `https://webnodejs.chittorgarh.com/cloud/report/data-read/25/1/4/{year}/{fy}/0/mainboard/0`
-- Use `scraper.fetch_ipo_listings_for_year(year)` — already implemented
-- Only fetch current year + previous year to avoid rate limits
+- All fetching lives in `ipo_feed/` — read `docs/IPO_FEED_ARCHITECTURE.md` first (API contract + runbook)
+- Use `ipo_feed.get_recent_listings(from_date, to_date)` and ALWAYS check `.health` (never treat empty as "no IPOs")
+- Legacy dict API for portal/Streamlit: `scraper.fetch_ipo_listings(...)` (cached)
+- `year` URL segment is the CALENDAR year (not fiscal); primary variant is `.../mainboard/all` (`/mainboard/0` broke Sep 2026)
+- Never build Chittorgarh URLs outside `ipo_feed/chittorgarh.py`
 - Filter to last 90 days for auto-sync, 730 days for full tracking
 
 Data quality checks:

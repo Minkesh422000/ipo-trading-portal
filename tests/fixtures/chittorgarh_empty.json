@@ -1,0 +1,12 @@
+{
+ "msg": 1,
+ "sSearchWhere": "",
+ "reportTableData": [],
+ "totalRecords": 0,
+ "totalPages": 1,
+ "iPageNo": "1",
+ "fldpage_size": 25,
+ "defaultSort": "IL.IPO_Listing_Datedesc",
+ "cacheKey": "cil_report:25:mainboard:0:1::2026:4:2025-26:",
+ "currentTime": "2026-12-01 12:18:24"
+}

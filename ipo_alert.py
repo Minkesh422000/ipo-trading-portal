@@ -30,6 +30,7 @@ Environment variables:
 from __future__ import annotations
 
 import csv
+import html
 import io
 import json
 import os
@@ -42,6 +43,8 @@ from math import floor
 
 sys.path.insert(0, os.path.dirname(__file__))
 
+from ipo_feed import FeedHealth, FeedResult, get_recent_listings
+from sheet_rows import NewIpo, SheetLayout, SheetLayoutError, append_ipo_rows, find_misplaced_rows
 from strategies.ipo_breakout import IPOBreakoutStrategy
 
 STATE_FILE = os.path.join(os.path.dirname(__file__), "alert_state.json")
@@ -165,7 +168,9 @@ def load_ipo_list(csv_url: str) -> tuple[list[dict], dict[str, float]]:
             sys.exit(1)
 
     reader = csv.DictReader(io.StringIO(raw))
+    today = date.today()
     ipos, capital_map = [], {}
+    frozen: dict[str, list[str]] = {}
     for row in reader:
         sym = row.get("nse_symbol", "").strip().upper()
         name = row.get("name", sym).strip()
@@ -177,7 +182,10 @@ def load_ipo_list(csv_url: str) -> tuple[list[dict], dict[str, float]]:
         except ValueError:
             print(f"[WARN] Skipping {sym} — bad listing_date: {listing_raw!r}")
             continue
-        if (date.today() - listing_date).days > 730:
+
+        reason = stop_tracking_reason(listing_date, row.get("status", ""), today)
+        if reason:
+            frozen.setdefault(reason, []).append(sym)
             continue
 
         capital_raw = row.get("capital_allocated", "").strip().replace(",", "")
@@ -188,8 +196,38 @@ def load_ipo_list(csv_url: str) -> tuple[list[dict], dict[str, float]]:
 
         ipos.append({"nse_symbol": sym, "name": name, "listing_date": listing_date})
 
+    for reason, syms in frozen.items():
+        print(f"[SHEET] Frozen ({reason}): {len(syms)} — {', '.join(syms)}")
     print(f"[SHEET] Loaded {len(ipos)} active IPO(s)")
     return ipos, capital_map
+
+
+# ── Tracking window ────────────────────────────────────────────────────────────
+# An IPO stops being tracked once ANY of these is true. Its sheet row is then
+# frozen: never re-scanned, never re-written, never included in Telegram.
+# The run that first detects T3/SL still writes the final values and shows it
+# once in that day's summary; from the next run on it is frozen.
+MAX_TRACKING_MONTHS = 4
+CLOSED_STATUSES = ("T3 Hit", "SL Hit")
+
+
+def _months_before(d: date, months: int) -> date:
+    """Same day `months` calendar months earlier (clamped to month end)."""
+    year, month = divmod(d.year * 12 + d.month - 1 - months, 12)
+    month += 1
+    next_month_first = date(year + (month == 12), month % 12 + 1, 1)
+    last_day = (next_month_first - timedelta(days=1)).day
+    return date(year, month, min(d.day, last_day))
+
+
+def stop_tracking_reason(listing_date: date, sheet_status: str, today: date) -> str:
+    """Why this IPO is no longer tracked ('' if it still is)."""
+    status = (sheet_status or "").strip()
+    if status in CLOSED_STATUSES:
+        return status
+    if listing_date < _months_before(today, MAX_TRACKING_MONTHS):
+        return f"listed > {MAX_TRACKING_MONTHS} months ago"
+    return ""
 
 
 # ── 4. Fetch OHLC ──────────────────────────────────────────────────────────────
@@ -208,38 +246,73 @@ def fetch_all_ohlc(ipo_list: list[dict]) -> dict[str, list[dict]]:
         sym = ipo["nse_symbol"]
         listing_date: date = ipo["listing_date"]
         fetch_to = min(date.today(), listing_date + timedelta(days=730))
-
         try:
-            ticker = yf.Ticker(f"{sym}.NS")
-            df = ticker.history(
-                start=listing_date.isoformat(),
-                end=(fetch_to + timedelta(days=1)).isoformat(),
-                interval="1d", auto_adjust=True,
-            )
-            if df is None or df.empty:
-                result[sym] = []
-                print(f"[OHLC] {sym}: no data")
-                continue
-
-            rows = []
-            for ts, row in df.iterrows():
-                bar_date = ts.date() if hasattr(ts, "date") else date.fromisoformat(str(ts)[:10])
-                rows.append({
-                    "date": bar_date.isoformat(),
-                    "open": float(row["Open"]), "high": float(row["High"]),
-                    "low":  float(row["Low"]),  "close": float(row["Close"]),
-                    "volume": int(row.get("Volume", 0)),
-                })
-            rows.sort(key=lambda x: x["date"])
-            result[sym] = rows
-            print(f"[OHLC] {sym}: {len(rows)} bars")
-        except Exception as e:
-            result[sym] = []
+            rows, source = _fetch_bars_with_fallback(yf, sym, listing_date, fetch_to)
+        except Exception as e:  # yfinance raises many unrelated types
+            rows, source = [], ""
             print(f"[OHLC] {sym}: failed — {e}")
-
+        result[sym] = rows
+        if not rows:
+            print(f"[OHLC] {sym}: no data")
+        else:
+            note = "" if source == "NS" else f"  (via {source} fallback)"
+            print(f"[OHLC] {sym}: {len(rows)} bars{note}")
         time.sleep(0.15)
 
     return result
+
+
+def _expected_min_bars(listing_date: date, fetch_to: date) -> int:
+    """Half the weekdays since listing — fewer means Yahoo sent a truncated series."""
+    weekdays = sum(
+        1 for i in range((fetch_to - listing_date).days + 1)
+        if (listing_date + timedelta(days=i)).weekday() < 5
+    )
+    return max(1, weekdays // 2)
+
+
+def _df_to_bars(df, listing_date: date, fetch_to: date) -> list[dict]:
+    rows = []
+    if df is None or df.empty:
+        return rows
+    for ts, row in df.iterrows():
+        bar_date = ts.date() if hasattr(ts, "date") else date.fromisoformat(str(ts)[:10])
+        if not (listing_date <= bar_date <= fetch_to):
+            continue
+        rows.append({
+            "date": bar_date.isoformat(),
+            "open": float(row["Open"]), "high": float(row["High"]),
+            "low":  float(row["Low"]),  "close": float(row["Close"]),
+            "volume": int(row.get("Volume", 0)),
+        })
+    rows.sort(key=lambda x: x["date"])
+    return rows
+
+
+def _fetch_bars_with_fallback(yf, sym: str, listing_date: date, fetch_to: date) -> tuple[list[dict], str]:
+    """
+    Yahoo sometimes returns a truncated series (e.g. 1 bar) for recent IPOs when
+    queried with start/end from cloud IPs. Try, in order, until the bar count is
+    plausible: NSE start/end → NSE period=max → BSE start/end. Returns (bars, source).
+    """
+    end = (fetch_to + timedelta(days=1)).isoformat()
+    attempts = (
+        ("NS", f"{sym}.NS", {"start": listing_date.isoformat(), "end": end}),
+        ("NS max", f"{sym}.NS", {"period": "max"}),
+        ("BSE", f"{sym}.BO", {"start": listing_date.isoformat(), "end": end}),
+    )
+    need = _expected_min_bars(listing_date, fetch_to)
+    best: tuple[list[dict], str] = ([], "")
+    for source, ticker, kwargs in attempts:
+        bars = _df_to_bars(
+            yf.Ticker(ticker).history(interval="1d", auto_adjust=True, **kwargs),
+            listing_date, fetch_to,
+        )
+        if len(bars) >= need:
+            return bars, source
+        if len(bars) > len(best[0]):
+            best = (bars, source)
+    return best
 
 
 # ── 5. Hit-date helpers ────────────────────────────────────────────────────────
@@ -384,60 +457,64 @@ def build_sheet_row(
 
 # ── 7. Auto-sync new IPOs from Chittorgarh → Sheet ───────────────────────────
 
-def fetch_chittorgarh_ipos(days_back: int = 90) -> list[dict]:
+SYNC_DAYS_BACK = 90
+
+
+def fetch_recent_ipos(days_back: int = SYNC_DAYS_BACK) -> FeedResult:
     """
-    Fetch recently listed IPOs from Chittorgarh API (no DB needed).
-    Returns [{nse_symbol, name, listing_date}] for NSE-listed IPOs
-    that listed within the last `days_back` days.
+    Recently listed NSE mainboard IPOs (newest first) plus a feed-health verdict.
+    All source/URL/year logic lives in ipo_feed — see docs/IPO_FEED_ARCHITECTURE.md.
     """
-    from scraper import fetch_ipo_listings_for_year
-
-    today     = date.today()
-    from_date = today - timedelta(days=days_back)
-
-    # Chittorgarh uses fiscal year: year N = FY Apr(N-1)–Mar(N)
-    # e.g. year=2027 → "2026-27" covers Apr 2026–Mar 2027
-    # Dates in Apr–Dec of year Y map to fiscal year N = Y+1
-    def _fy_num(d: date) -> int:
-        return d.year + 1 if d.month >= 4 else d.year
-
-    years     = sorted(set([_fy_num(from_date), _fy_num(today)]))
-
-    all_ipos: list[dict] = []
-    for year in years:
-        try:
-            all_ipos.extend(fetch_ipo_listings_for_year(year))
-        except Exception as e:
-            print(f"[CHITTORGARH] Failed to fetch {year}: {e}")
-
-    result = []
-    for ipo in all_ipos:
-        sym          = (ipo.get("nse_symbol") or "").strip().upper()
-        listing_date = ipo.get("listing_date")
-        name         = (ipo.get("name") or sym).strip()
-        if not sym or not listing_date:
-            continue
-        if from_date <= listing_date <= today:
-            result.append({"nse_symbol": sym, "name": name, "listing_date": listing_date})
-
-    result.sort(key=lambda x: x["listing_date"], reverse=True)
-    return result
+    today = date.today()
+    print("[FEED] Fetching recent IPO listings...")
+    feed  = get_recent_listings(today - timedelta(days=days_back), today)
+    print(f"[FEED] {feed.health.value}: {len(feed.listings)} NSE mainboard IPOs in last {days_back} days")
+    return feed
 
 
-def sync_chittorgarh_to_sheet(csv_url: str) -> None:
+def build_feed_warning(feed: FeedResult) -> str:
+    """Telegram warning for an unhealthy feed (HTML parse mode)."""
+    details = "\n".join(f"• {html.escape(m)}" for m in feed.messages[:5]) or "• (no details)"
+    impact = (
+        "New IPOs are still being added (via fallback), but the primary endpoint needs updating."
+        if feed.health is FeedHealth.FALLBACK_USED
+        else "New IPOs may NOT be added to the sheet until this is fixed."
+    )
+    return (
+        f"⚠️ <b>IPO feed problem: {feed.health.value}</b>\n\n"
+        f"{details}\n\n"
+        f"{impact}\n"
+        f"<i>Runbook: docs/IPO_FEED_ARCHITECTURE.md</i>"
+    )[:4000]
+
+
+def build_feed_status_line(feed: FeedResult | None) -> str:
+    """One-line feed status for the EOD summary, so a broken feed is visible every day."""
+    if feed is None:
+        return "📡 Feed: <i>not checked</i>"
+    icon = "✓" if feed.ok else "⚠️"
+    source = ", ".join(feed.sources) or "no source"
+    if feed.newest:
+        newest = f"newest {feed.newest.nse_symbol or html.escape(feed.newest.name)} {feed.newest.listing_date:%d %b}"
+    else:
+        newest = "no listings"
+    status = "" if feed.ok else f" <b>{feed.health.value}</b> —"
+    return f"📡 Feed: {icon}{status} {newest} ({source})"
+
+
+def sync_ipos_to_sheet(csv_url: str, feed: FeedResult) -> None:
     """
-    Fetch recent IPOs from Chittorgarh and append any new ones to the Google Sheet.
+    Append IPOs from `feed` that are missing from the Google Sheet.
 
     - Requires GSHEET_SERVICE_ACCOUNT_JSON for write access.
     - Skips silently if credentials are not set.
-    - Only adds NSE-listed IPOs from the last 90 days.
     - Never overwrites existing rows — only appends missing symbols.
     """
     import base64
 
     sa_raw = os.getenv("GSHEET_SERVICE_ACCOUNT_JSON", "").strip()
     if not sa_raw:
-        print("[SYNC] No service account set — skipping Chittorgarh auto-sync.")
+        print("[SYNC] No service account set — skipping IPO auto-sync.")
         return
 
     try:
@@ -447,14 +524,14 @@ def sync_chittorgarh_to_sheet(csv_url: str) -> None:
         print("[SYNC] gspread not installed — skipping sync.")
         return
 
-    # Fetch from Chittorgarh
-    print("[SYNC] Fetching recent IPOs from Chittorgarh...")
-    try:
-        new_ipos = fetch_chittorgarh_ipos(days_back=90)
-    except Exception as e:
-        print(f"[SYNC] Chittorgarh fetch error: {e}")
+    # Newest first, as the sheet has always been appended
+    new_ipos = [
+        {"nse_symbol": l.nse_symbol, "name": l.name or l.nse_symbol, "listing_date": l.listing_date}
+        for l in sorted(feed.listings, key=lambda l: l.listing_date, reverse=True)
+    ]
+    if not new_ipos:
+        print("[SYNC] Feed returned no IPOs — nothing to add.")
         return
-    print(f"[SYNC] Found {len(new_ipos)} recently listed NSE IPOs")
 
     # Open Google Sheet
     try:
@@ -480,39 +557,61 @@ def sync_chittorgarh_to_sheet(csv_url: str) -> None:
         print(f"[SYNC] Cannot open sheet: {e}")
         return
 
-    # Read existing symbols so we don't duplicate rows
-    all_values = ws.get_all_values()
-    if not all_values:
+    if not ws.get_all_values():
         # Empty sheet — write headers first
-        ws.update("A1", [SHEET_HEADERS])
-        existing_symbols: set[str] = set()
-    else:
-        headers   = [h.strip().lower() for h in all_values[0]]
-        sym_col   = headers.index("nse_symbol") if "nse_symbol" in headers else 0
-        existing_symbols = {
-            r[sym_col].strip().upper()
-            for r in all_values[1:]
-            if len(r) > sym_col and r[sym_col].strip()
-        }
+        ws.update(values=[SHEET_HEADERS], range_name="A1")
 
-    # Append new IPOs (user fills capital_allocated later)
-    added = 0
-    for ipo in new_ipos:
-        sym = ipo["nse_symbol"]
-        if sym in existing_symbols:
-            continue
-        ws.append_row(
-            [sym, ipo["name"], ipo["listing_date"].isoformat(), "", "Watching"],
-            value_input_option="USER_ENTERED",
-        )
-        existing_symbols.add(sym)
-        added += 1
-        print(f"[SYNC] + {sym}  ({ipo['name']})  listed {ipo['listing_date']}")
+    # Explicit A{n} writes + read-back verification (append_row misplaced rows — BUG-009)
+    ipos = [NewIpo(i["nse_symbol"], i["name"], i["listing_date"]) for i in new_ipos]
+    _warn_if_misplaced_rows(ws, ipos)
+    try:
+        added = append_ipo_rows(ws, ipos)
+    except (RuntimeError, SheetLayoutError) as e:
+        print(f"[ERROR] [SYNC] {e}")
+        send_alert(f"⚠️ <b>IPO sheet sync failed</b>\n{html.escape(str(e))}")
+        return
 
-    if added == 0:
+    for ipo in added:
+        print(f"[SYNC] + {ipo.nse_symbol}  ({ipo.name})  listed {ipo.listing_date}")
+    if not added:
         print("[SYNC] Sheet already up to date — no new IPOs to add.")
     else:
-        print(f"[SYNC] Added {added} new IPO(s). Set capital_allocated to track gains.")
+        print(f"[SYNC] Added {len(added)} new IPO(s). Set capital_allocated to track gains.")
+
+
+def open_worksheet(csv_url: str):
+    """First worksheet of the sheet behind `csv_url` via the service account, or None."""
+    import base64
+
+    sa_raw = os.getenv("GSHEET_SERVICE_ACCOUNT_JSON", "").strip()
+    sheet_id = _extract_sheet_id(csv_url)
+    if not sa_raw or not sheet_id:
+        print("[ERROR] [SHEET] Need GSHEET_SERVICE_ACCOUNT_JSON and a Google Sheet URL.")
+        return None
+    import gspread
+    from google.oauth2.service_account import Credentials
+    try:
+        sa_info = json.loads(base64.b64decode(sa_raw).decode())
+    except (ValueError, UnicodeDecodeError):
+        sa_info = json.loads(sa_raw)
+    creds = Credentials.from_service_account_info(
+        sa_info, scopes=["https://www.googleapis.com/auth/spreadsheets"]
+    )
+    return gspread.authorize(creds).open_by_key(sheet_id).get_worksheet(0)
+
+
+def _warn_if_misplaced_rows(ws, ipos: list[NewIpo]) -> None:
+    """Log rows an old append_row() put outside the nse_symbol column (cleanup: backfill workflow)."""
+    all_values = ws.get_all_values()
+    names = {i.nse_symbol: i.name for i in ipos}
+    try:
+        misplaced = find_misplaced_rows(all_values, SheetLayout.from_values(all_values), names)
+    except SheetLayoutError:
+        return  # reported by append_ipo_rows
+    if misplaced:
+        rows = ", ".join(str(m.row_number) for m in misplaced[:10])
+        print(f"[WARN] [SYNC] {len(misplaced)} misplaced IPO row(s) (rows {rows}…) — "
+              f"run the IPO alerts workflow with task=backfill-dry-run, then backfill-apply")
 
 
 # ── 8. Write back to Google Sheet ─────────────────────────────────────────────
@@ -718,8 +817,13 @@ def main() -> None:
     csv_url = _require_env("GSHEET_CSV_URL")
     state   = load_state()
 
-    # Step 1 — Auto-add new IPOs from Chittorgarh (requires service account)
-    sync_chittorgarh_to_sheet(csv_url)
+    # Step 1 — Fetch IPO listings; shout if the feed is unhealthy (never fail silently)
+    feed = fetch_recent_ipos()
+    if not feed.ok:
+        send_alert(build_feed_warning(feed))
+
+    # Step 1b — Auto-add new IPOs to the sheet (requires service account)
+    sync_ipos_to_sheet(csv_url, feed)
 
     # Step 2 — Read the (now up-to-date) sheet
     ipo_list, capital_map = load_ipo_list(csv_url)
@@ -829,6 +933,7 @@ def main() -> None:
         f"✅ <b>IPO Scanner ran — {run_time}</b>\n"
         f"Scanned <b>{len(scanner_rows)}</b> IPOs  |  Alerts sent: <b>{alerts_sent}</b>\n"
         f"{status_lines}\n\n"
+        f"{build_feed_status_line(feed)}\n"
         f"<a href='{sheet_link}'>📊 Open Google Sheet</a>"
     )
     send_alert(summary)

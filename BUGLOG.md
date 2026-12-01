@@ -86,6 +86,58 @@ ALTER TABLE signals ADD COLUMN IF NOT EXISTS gtt_t2_id INTEGER;
 
 ---
 
+### BUG-008 — IPO auto-sync silently stopped after MANIKA (21 Sep 2026)
+**Files:** `scraper.py`, `ipo_alert.py` → replaced by the new `ipo_feed/` package
+**Symptom:** No IPO listed after Manika Plastech (2026-09-21) was added to the sheet or alerted. Runs stayed green and logged "Found 0 recently listed NSE IPOs".
+**Root cause:** Chittorgarh changed report 25's `sub_parameter_id` path segment from `0` to `all`. `…/mainboard/0` now returns HTTP 200 with **0 rows for every year**, and the code treated an empty reply as "no new IPOs". About 36 mainboard IPOs were missed (HEROMOTORS, JSIPL, SSRETAIL … CRYSTALCP, MAHACOAL).
+**Wrong first fix (reverted):** `72c4602` assumed the `year` segment was fiscal and sent `year=2027` in Dec 2026, which also returns 0 rows. The `year` segment is the **calendar** year, and the `fy` segment is ignored.
+**Contributing design flaws:** duplicated fetch/year logic in two files, no empty-response detection, a `scrape_cache` that never expired, and the URL parameters hard-coded in a string.
+**Fix:**
+- New `ipo_feed/` package is the single source of IPO listings (`get_recent_listings`), with calendar-year selection.
+- Primary URL is `mainboard/all`. Ordered fallbacks are `all/all` (SME filtered locally) and legacy `mainboard/0`.
+- Health verdict: `FETCH_FAILED / EMPTY / SCHEMA_CHANGED / STALE / FALLBACK_USED / OK`. Anything other than OK sends a Telegram ⚠️, and the EOD summary always shows a `📡 Feed:` line.
+- `scraper.py` is now a thin facade. The current year's cache expires after 6 h, and empty results are never cached.
+- Weekly live CI check: `.github/workflows/feed_health.yml` (`pytest -m live`).
+- Tests: `tests/test_ipo_feed.py`, `tests/test_scraper_cache.py`, `tests/test_feed_live.py`.
+
+**Backfill:** done 1 Dec 2026 with `task=backfill-apply`: 34 IPOs written to rows 75–108.
+**Docs/runbook:** `docs/IPO_FEED_ARCHITECTURE.md`
+
+---
+
+### BUG-009 — Sheet sync: `append_row()` placed rows outside the `nse_symbol` column
+**File:** `ipo_alert.py` → `sync_ipos_to_sheet()`
+**Symptom:** The sync logged "+ HEROMOTORS …" on two consecutive runs. The scanner never saw the rows, and the second run added them all again.
+**Root cause:** `ws.append_row()` lets Google guess the table position, so values were not placed under the column titles.
+**Fix:** New `sheet_rows.py`.
+- Columns are found by reading the **header titles in row 1**, and values are written only under `nse_symbol` / `name` / `listing_date` / `status`.
+- Writes go to explicit A1 cells starting at the row after the last `nse_symbol`, and are refused if a target cell is not empty.
+- The sheet is re-read to verify. If the symbols are missing, a Telegram alert is sent.
+
+**One-time backfill:** `tools/backfill_sheet.py`, run via `ipo_alerts.yml` with `task=backfill-dry-run`, then `backfill-apply`.
+
+---
+
+### BUG-010 — OHLC: Yahoo returned 1 bar for recent IPOs from GitHub runners
+**File:** `ipo_alert.py` → `fetch_all_ohlc()`
+**Symptom:** 16 newly added IPOs showed `No Data`. The same query run locally returned full history.
+**Fix:** `_fetch_bars_with_fallback()` checks the bar count against weekdays since listing. If it's too short, it retries with NSE `period=max`, then the `.BO` ticker. The log shows when a fallback was used.
+
+---
+
+### CHANGE-005 — Stop tracking finished or old IPOs (Dec 2026)
+**File:** `ipo_alert.py` → `load_ipo_list()` / `stop_tracking_reason()`
+**Rule:** An IPO is no longer tracked once **any** of these is true:
+- it was listed more than 4 calendar months ago (`MAX_TRACKING_MONTHS`)
+- its sheet status is `T3 Hit`
+- its sheet status is `SL Hit`
+
+**Effect:** The row is **frozen**. It keeps its final values in the sheet but is no longer scanned, written back, or included in Telegram alerts or the EOD summary.
+
+The run that first detects T3/SL still writes the result and shows it once in that day's summary. Rows are never deleted. When first enabled (1 Dec 2026), 39 of 107 IPOs were frozen (15 T3 Hit, 9 SL Hit, 15 older than 4 months), leaving 68 tracked.
+
+---
+
 ## Known Limitations / Future Work
 
 | # | Item | Priority |

@@ -7,6 +7,21 @@ on:
 
   # Allow manual trigger from GitHub Actions tab
   workflow_dispatch:
+    inputs:
+      task:
+        description: 'scan = normal daily run | backfill-dry-run / backfill-apply = one-time IPO sheet backfill'
+        required: true
+        default: 'scan'
+        type: choice
+        options: [scan, backfill-dry-run, backfill-apply]
+      days_back:
+        description: '(backfill) IPOs listed in the last N days'
+        required: false
+        default: '90'
+      start_row:
+        description: '(backfill) first sheet row to write; 0 = row after last nse_symbol'
+        required: false
+        default: '75'
 
 jobs:
   run-alerts:
@@ -26,6 +41,7 @@ jobs:
         run: pip install yfinance requests pandas pytz gspread google-auth
 
       - name: Run IPO alert script
+        if: ${{ github.event_name == 'schedule' || inputs.task == 'scan' }}
         env:
           GSHEET_CSV_URL:              ${{ secrets.GSHEET_CSV_URL }}
           TELEGRAM_BOT_TOKEN:          ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -33,7 +49,23 @@ jobs:
           GSHEET_SERVICE_ACCOUNT_JSON: ${{ secrets.GSHEET_SERVICE_ACCOUNT_JSON }}
         run: python ipo_alert.py
 
+      - name: Backfill IPO sheet (one-time)
+        if: ${{ startsWith(inputs.task, 'backfill') }}
+        env:
+          GSHEET_CSV_URL:              ${{ secrets.GSHEET_CSV_URL }}
+          TELEGRAM_BOT_TOKEN:          ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID:            ${{ secrets.TELEGRAM_CHAT_ID }}
+          GSHEET_SERVICE_ACCOUNT_JSON: ${{ secrets.GSHEET_SERVICE_ACCOUNT_JSON }}
+          TASK:                        ${{ inputs.task }}
+          DAYS_BACK:                   ${{ inputs.days_back }}
+          START_ROW:                   ${{ inputs.start_row }}
+        run: |
+          ARGS="--days-back ${DAYS_BACK:-90} --start-row ${START_ROW:-0}"
+          if [ "$TASK" = "backfill-apply" ]; then ARGS="$ARGS --apply"; fi
+          python tools/backfill_sheet.py $ARGS
+
       - name: Commit updated alert state
+        if: ${{ github.event_name == 'schedule' || inputs.task == 'scan' }}
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

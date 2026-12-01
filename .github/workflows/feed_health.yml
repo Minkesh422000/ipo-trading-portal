@@ -1,0 +1,38 @@
+name: IPO Feed Health
+
+# Weekly live check of the external IPO listing source (Chittorgarh).
+# If the source changes its URL/format again, this job goes red and GitHub
+# emails the repo owner — independently of Telegram. See docs/IPO_FEED_ARCHITECTURE.md.
+
+on:
+  schedule:
+    # Monday 03:30 UTC = 9:00 AM IST
+    - cron: '30 3 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'ipo_feed/**'
+      - 'scraper.py'
+      - 'tests/test_ipo_feed.py'
+      - 'tests/test_feed_live.py'
+
+jobs:
+  feed-health:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests pytest
+
+      - name: Offline feed tests
+        run: pytest tests/test_ipo_feed.py -q
+
+      - name: Live feed smoke test
+        run: pytest -m live tests/test_feed_live.py -q
