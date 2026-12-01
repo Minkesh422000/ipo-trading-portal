@@ -44,6 +44,7 @@ from math import floor
 sys.path.insert(0, os.path.dirname(__file__))
 
 from ipo_feed import FeedHealth, FeedResult, get_recent_listings
+from sheet_rows import NewIpo, SheetLayout, SheetLayoutError, append_ipo_rows, find_misplaced_rows
 from strategies.ipo_breakout import IPOBreakoutStrategy
 
 STATE_FILE = os.path.join(os.path.dirname(__file__), "alert_state.json")
@@ -486,39 +487,61 @@ def sync_ipos_to_sheet(csv_url: str, feed: FeedResult) -> None:
         print(f"[SYNC] Cannot open sheet: {e}")
         return
 
-    # Read existing symbols so we don't duplicate rows
-    all_values = ws.get_all_values()
-    if not all_values:
+    if not ws.get_all_values():
         # Empty sheet — write headers first
-        ws.update("A1", [SHEET_HEADERS])
-        existing_symbols: set[str] = set()
-    else:
-        headers   = [h.strip().lower() for h in all_values[0]]
-        sym_col   = headers.index("nse_symbol") if "nse_symbol" in headers else 0
-        existing_symbols = {
-            r[sym_col].strip().upper()
-            for r in all_values[1:]
-            if len(r) > sym_col and r[sym_col].strip()
-        }
+        ws.update(values=[SHEET_HEADERS], range_name="A1")
 
-    # Append new IPOs (user fills capital_allocated later)
-    added = 0
-    for ipo in new_ipos:
-        sym = ipo["nse_symbol"]
-        if sym in existing_symbols:
-            continue
-        ws.append_row(
-            [sym, ipo["name"], ipo["listing_date"].isoformat(), "", "Watching"],
-            value_input_option="USER_ENTERED",
-        )
-        existing_symbols.add(sym)
-        added += 1
-        print(f"[SYNC] + {sym}  ({ipo['name']})  listed {ipo['listing_date']}")
+    # Explicit A{n} writes + read-back verification (append_row misplaced rows — BUG-009)
+    ipos = [NewIpo(i["nse_symbol"], i["name"], i["listing_date"]) for i in new_ipos]
+    _warn_if_misplaced_rows(ws, ipos)
+    try:
+        added = append_ipo_rows(ws, ipos)
+    except (RuntimeError, SheetLayoutError) as e:
+        print(f"[ERROR] [SYNC] {e}")
+        send_alert(f"⚠️ <b>IPO sheet sync failed</b>\n{html.escape(str(e))}")
+        return
 
-    if added == 0:
+    for ipo in added:
+        print(f"[SYNC] + {ipo.nse_symbol}  ({ipo.name})  listed {ipo.listing_date}")
+    if not added:
         print("[SYNC] Sheet already up to date — no new IPOs to add.")
     else:
-        print(f"[SYNC] Added {added} new IPO(s). Set capital_allocated to track gains.")
+        print(f"[SYNC] Added {len(added)} new IPO(s). Set capital_allocated to track gains.")
+
+
+def open_worksheet(csv_url: str):
+    """First worksheet of the sheet behind `csv_url` via the service account, or None."""
+    import base64
+
+    sa_raw = os.getenv("GSHEET_SERVICE_ACCOUNT_JSON", "").strip()
+    sheet_id = _extract_sheet_id(csv_url)
+    if not sa_raw or not sheet_id:
+        print("[ERROR] [SHEET] Need GSHEET_SERVICE_ACCOUNT_JSON and a Google Sheet URL.")
+        return None
+    import gspread
+    from google.oauth2.service_account import Credentials
+    try:
+        sa_info = json.loads(base64.b64decode(sa_raw).decode())
+    except (ValueError, UnicodeDecodeError):
+        sa_info = json.loads(sa_raw)
+    creds = Credentials.from_service_account_info(
+        sa_info, scopes=["https://www.googleapis.com/auth/spreadsheets"]
+    )
+    return gspread.authorize(creds).open_by_key(sheet_id).get_worksheet(0)
+
+
+def _warn_if_misplaced_rows(ws, ipos: list[NewIpo]) -> None:
+    """Log rows an old append_row() put outside the nse_symbol column (cleanup: backfill workflow)."""
+    all_values = ws.get_all_values()
+    names = {i.nse_symbol: i.name for i in ipos}
+    try:
+        misplaced = find_misplaced_rows(all_values, SheetLayout.from_values(all_values), names)
+    except SheetLayoutError:
+        return  # reported by append_ipo_rows
+    if misplaced:
+        rows = ", ".join(str(m.row_number) for m in misplaced[:10])
+        print(f"[WARN] [SYNC] {len(misplaced)} misplaced IPO row(s) (rows {rows}…) — "
+              f"run the 'IPO Sheet Backfill' workflow to clean up")
 
 
 # ── 8. Write back to Google Sheet ─────────────────────────────────────────────
